@@ -92,6 +92,7 @@ interface Suggestion {
 
 interface CalendarMeeting {
   id: number
+  request_id?: number
   type: 'student_meeting'
   start_time: string
   end_time: string
@@ -680,7 +681,19 @@ export default function TADashboard() {
           />
         )}
         {tab === 'workflow' && <WorkflowTab />}
-        {tab === 'calendar' && <CalendarTab data={calendar} />}
+        {tab === 'calendar' && (
+          <CalendarTab
+            data={calendar}
+            onRefresh={async () => {
+              const [calRes, notifRes] = await Promise.all([
+                api.get('/ta/calendar'),
+                api.get('/ta/notifications'),
+              ])
+              setCalendar(calRes.data)
+              setNotifications(notifRes.data)
+            }}
+          />
+        )}
         {tab === 'analytics' && (
           <AnalyticsTab scores={cogScores} burnout={burnout} density={density} />
         )}
@@ -1350,12 +1363,96 @@ function StudentHistoryPanel({ historyData, loading }: { historyData: StudentHis
 
 // ── Calendar Tab ───────────────────────────────────────────────────────────────
 
-function CalendarTab({ data }: { data: { meetings: CalendarMeeting[]; professor_blocks: ProfessorBlock[] } | null }) {
+function toLocalDatetimeInput(iso: string): string {
+  const d = new Date(iso)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function CalendarTab({
+  data,
+  onRefresh,
+}: {
+  data: { meetings: CalendarMeeting[]; professor_blocks: ProfessorBlock[] } | null
+  onRefresh: () => Promise<void>
+}) {
+  const [rescheduleId, setRescheduleId] = useState<number | null>(null)
+  const [newStartLocal, setNewStartLocal] = useState('')
+  const [durationMins, setDurationMins] = useState(30)
+  const [cancelId, setCancelId] = useState<number | null>(null)
+  const [reopenRequest, setReopenRequest] = useState(true)
+  const [busyId, setBusyId] = useState<number | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionBanner, setActionBanner] = useState<string | null>(null)
+
   if (!data) return <div className="p-8 text-gray-400 text-sm text-center">Loading…</div>
+
+  function openReschedule(m: CalendarMeeting) {
+    const mins = Math.max(15, Math.round((new Date(m.end_time).getTime() - new Date(m.start_time).getTime()) / 60000))
+    setCancelId(null)
+    setActionError(null)
+    setRescheduleId(m.id)
+    setNewStartLocal(toLocalDatetimeInput(m.start_time))
+    setDurationMins([15, 30, 45, 60].includes(mins) ? mins : 30)
+  }
+
+  function openCancel(m: CalendarMeeting) {
+    setRescheduleId(null)
+    setActionError(null)
+    setReopenRequest(true)
+    setCancelId(m.id)
+  }
+
+  async function submitReschedule(meetingId: number) {
+    if (!newStartLocal) return
+    const start = new Date(newStartLocal)
+    if (isNaN(start.getTime())) {
+      setActionError('Please enter a valid start date and time.')
+      return
+    }
+    const end = new Date(start.getTime() + durationMins * 60000)
+    setBusyId(meetingId)
+    setActionError(null)
+    try {
+      await api.patch(`/ta/meetings/${meetingId}/reschedule`, {
+        start_time: start.toISOString(),
+        end_time: end.toISOString(),
+      })
+      setRescheduleId(null)
+      setActionBanner('Meeting rescheduled and calendar updated.')
+      await onRefresh()
+    } catch (err: any) {
+      setActionError(err?.response?.data?.detail || 'Failed to reschedule meeting.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function submitCancel(meetingId: number) {
+    setBusyId(meetingId)
+    setActionError(null)
+    try {
+      await api.delete(`/ta/meetings/${meetingId}`, {
+        params: { reopen_request: reopenRequest },
+      })
+      setCancelId(null)
+      setActionBanner(
+        reopenRequest
+          ? 'Meeting cancelled — request returned to your Pending queue.'
+          : 'Meeting cancelled.'
+      )
+      await onRefresh()
+    } catch (err: any) {
+      setActionError(err?.response?.data?.detail || 'Failed to cancel meeting.')
+    } finally {
+      setBusyId(null)
+    }
+  }
 
   const allEvents = [
     ...data.meetings.map(m => ({
       id: `m-${m.id}`,
+      meeting: m as CalendarMeeting | null,
       start: m.start_time,
       end: m.end_time,
       label: `Meeting with ${m.student.name}`,
@@ -1365,6 +1462,7 @@ function CalendarTab({ data }: { data: { meetings: CalendarMeeting[]; professor_
     })),
     ...data.professor_blocks.map(b => ({
       id: `b-${b.id}`,
+      meeting: null as CalendarMeeting | null,
       start: b.start_time,
       end: b.end_time,
       label: b.title,
@@ -1375,32 +1473,160 @@ function CalendarTab({ data }: { data: { meetings: CalendarMeeting[]; professor_
   ].sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
 
   if (allEvents.length === 0) {
-    return <div className="p-8 text-gray-400 text-sm text-center">No upcoming events</div>
+    return (
+      <div className="p-8 text-gray-400 text-sm text-center">
+        {actionBanner && (
+          <div className="mb-4 max-w-md mx-auto bg-green-50 border border-green-200 text-green-700 rounded-lg px-4 py-2 text-xs font-medium">
+            {actionBanner}
+          </div>
+        )}
+        No upcoming events
+      </div>
+    )
   }
 
   return (
     <div className="p-6 max-w-3xl mx-auto">
-      <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-4">Upcoming Events</h2>
-      <div className="flex flex-col gap-2">
-        {allEvents.map(ev => (
-          <div key={ev.id} className={`rounded-xl border px-4 py-3 flex items-center justify-between ${ev.color}`}>
-            <div>
-              <p className="text-sm font-medium">{ev.label}</p>
-              <p className="text-xs opacity-70">{fmt(ev.start)} → {fmt(ev.end)}</p>
-              {ev.sub && <p className="text-xs opacity-60">{ev.sub}</p>}
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide">Upcoming Events</h2>
+      </div>
+
+      {actionBanner && (
+        <div className="mb-4 bg-green-50 border border-green-200 text-green-700 rounded-xl px-4 py-2.5 text-xs font-medium flex items-center justify-between">
+          <span>{actionBanner}</span>
+          <button onClick={() => setActionBanner(null)} className="text-green-600 hover:text-green-900 ml-3">✕</button>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="mb-4 bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-2.5 text-xs font-medium flex items-center justify-between">
+          <span>{actionError}</span>
+          <button onClick={() => setActionError(null)} className="text-red-600 hover:text-red-900 ml-3">✕</button>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-2.5">
+        {allEvents.map(ev => {
+          const m = ev.meeting
+          const isRescheduling = m !== null && rescheduleId === m.id
+          const isCancelling = m !== null && cancelId === m.id
+          const isBusy = m !== null && busyId === m.id
+
+          return (
+            <div key={ev.id} className={`rounded-xl border px-4 py-3 flex flex-col gap-2.5 ${ev.color}`}>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <p className="text-sm font-medium">{ev.label}</p>
+                  <p className="text-xs opacity-70">{fmt(ev.start)} → {fmt(ev.end)}</p>
+                  {ev.sub && <p className="text-xs opacity-60">{ev.sub}</p>}
+                </div>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {ev.link && (
+                    <a
+                      href={ev.link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs font-medium bg-white border border-indigo-300 text-indigo-700 px-3 py-1.5 rounded-lg hover:bg-indigo-50 transition"
+                    >
+                      Join Meet
+                    </a>
+                  )}
+                  {m && (
+                    <>
+                      <button
+                        onClick={() => (isRescheduling ? setRescheduleId(null) : openReschedule(m))}
+                        disabled={isBusy}
+                        className="text-xs font-medium bg-white border border-indigo-300 text-indigo-700 px-3 py-1.5 rounded-lg hover:bg-indigo-50 disabled:opacity-50 transition"
+                      >
+                        Reschedule
+                      </button>
+                      <button
+                        onClick={() => (isCancelling ? setCancelId(null) : openCancel(m))}
+                        disabled={isBusy}
+                        className="text-xs font-medium bg-white border border-red-200 text-red-600 px-3 py-1.5 rounded-lg hover:bg-red-50 disabled:opacity-50 transition"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Inline Reschedule form */}
+              {m && isRescheduling && (
+                <div className="bg-white rounded-lg border border-indigo-200 p-3 text-gray-800 flex flex-col gap-2.5">
+                  <p className="text-xs font-semibold text-gray-700">Pick a new time for {m.student.name}</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      type="datetime-local"
+                      value={newStartLocal}
+                      onChange={e => setNewStartLocal(e.target.value)}
+                      className="border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                    <select
+                      value={durationMins}
+                      onChange={e => setDurationMins(Number(e.target.value))}
+                      className="border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    >
+                      <option value={15}>15 min</option>
+                      <option value={30}>30 min</option>
+                      <option value={45}>45 min</option>
+                      <option value={60}>60 min</option>
+                    </select>
+                    <button
+                      onClick={() => submitReschedule(m.id)}
+                      disabled={isBusy || !newStartLocal}
+                      className="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 transition"
+                    >
+                      {isBusy ? 'Saving…' : 'Save new time'}
+                    </button>
+                    <button
+                      onClick={() => setRescheduleId(null)}
+                      disabled={isBusy}
+                      className="text-xs text-gray-500 hover:text-gray-800 px-2 py-1.5"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Inline Cancel confirmation */}
+              {m && isCancelling && (
+                <div className="bg-white rounded-lg border border-red-200 p-3 text-gray-800 flex flex-col gap-2.5">
+                  <p className="text-xs font-semibold text-red-700">
+                    Cancel meeting with {m.student.name}? This will also remove the Google Calendar event.
+                  </p>
+                  <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={reopenRequest}
+                      onChange={e => setReopenRequest(e.target.checked)}
+                      className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    Return this request to my Pending queue so I can rebook it later
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => submitCancel(m.id)}
+                      disabled={isBusy}
+                      className="bg-red-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:bg-red-700 disabled:opacity-50 transition"
+                    >
+                      {isBusy ? 'Cancelling…' : 'Confirm Cancel'}
+                    </button>
+                    <button
+                      onClick={() => setCancelId(null)}
+                      disabled={isBusy}
+                      className="text-xs text-gray-500 hover:text-gray-800 px-2 py-1.5"
+                    >
+                      Keep Meeting
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-            {ev.link && (
-              <a
-                href={ev.link}
-                target="_blank"
-                rel="noreferrer"
-                className="text-xs font-medium bg-white border border-indigo-300 text-indigo-700 px-3 py-1.5 rounded-lg hover:bg-indigo-50 transition shrink-0"
-              >
-                Join Meet
-              </a>
-            )}
-          </div>
-        ))}
+          )
+        })}
       </div>
       <div className="mt-6 flex gap-4 text-xs text-gray-500">
         <span className="flex items-center gap-1"><span className="w-3 h-3 rounded-sm bg-indigo-200 border border-indigo-300 inline-block"></span> Student meeting</span>
