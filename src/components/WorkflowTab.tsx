@@ -18,6 +18,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import api from '../lib/api'
+import BurnoutBadge from './BurnoutBadge'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 // All response shapes mirror the backend Pydantic models. Keep these in sync if the
@@ -65,18 +66,45 @@ interface SlotsCanvas {
   }
 }
 
+// Canvas variant: TA's current cognitive load and 7-day burnout snapshot
+interface CognitiveLoadCanvas {
+  type: 'cognitive_load'
+  data: {
+    today_score: number
+    burnout_risk: 'LOW' | 'MEDIUM' | 'HIGH'
+    today_meeting_count: number
+    upcoming_7d_meetings: number
+    daily_scores: Array<{
+      date: string
+      score: number
+      burnout_risk: string
+      meeting_count: number
+    }>
+  }
+}
+
 // Discriminated union — the `type` field tells us which `data` shape to expect.
 // `action` is a catch-all the backend may return; we render it via ActionCard.
-type Canvas = RequestsCanvas | HistoryCanvas | SlotsCanvas | { type: 'action'; data: any } | null
+type Canvas =
+  | RequestsCanvas
+  | HistoryCanvas
+  | SlotsCanvas
+  | CognitiveLoadCanvas
+  | { type: 'action'; data: any }
+  | null
 
 // A pending action the user must confirm before we mutate anything server-side.
 interface ProposedAction {
-  kind: 'book' | 'decline'
+  kind: 'book' | 'decline' | 'decision'
   request_id: number
   student_name: string
   start_time?: string                // book only
   end_time?: string                  // book only
   simple?: boolean                   // book only — skips Meet link if true
+  question_summary?: string          // decision only
+  context?: string                   // decision only
+  ta_recommendation?: string         // decision only
+  options?: string[]                 // decision only
   summary: string                    // human-readable "what will happen"
 }
 
@@ -98,25 +126,51 @@ function fmt(iso: string) {
 
 const PRIORITY_LABEL: Record<number, string> = { 1: 'P1', 2: 'P2', 3: 'P3', 4: 'P4' }
 
+const INITIAL_GREETING: ChatMsg = {
+  role: 'assistant',
+  content: "Hi — ask me to pull up a student's history, find optimal slots, check your cognitive load, or draft a professor decision card. I'll work it out on the right.",
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 export default function WorkflowTab() {
   // Chat history starts with an assistant greeting so the pane isn't empty.
-  const [messages, setMessages] = useState<ChatMsg[]>([
-    { role: 'assistant', content: "Hi — ask me to pull up a student's history, find optimal slots, or surface the request queue. I'll work it out on the right." },
-  ])
+  const [messages, setMessages] = useState<ChatMsg[]>([INITIAL_GREETING])
   const [input, setInput] = useState('')                                    // textarea content
   const [sending, setSending] = useState(false)                             // chat request in flight
   const [canvas, setCanvas] = useState<Canvas>(null)                        // current right-pane view
   const [pendingAction, setPendingAction] = useState<ProposedAction | null>(null) // confirmation card
   const [actionMsg, setActionMsg] = useState<string | null>(null)           // post-action success/error banner
-  const [actionBusy, setActionBusy] = useState(false)                       // book/decline request in flight
+  const [actionBusy, setActionBusy] = useState(false)                       // book/decline/decision request in flight
   const scrollRef = useRef<HTMLDivElement>(null)                            // chat scroll container
+
+  // Restore persisted chat history from Redis on mount (best-effort).
+  useEffect(() => {
+    api.get<{ messages: ChatMsg[]; canvas: Canvas; proposed_action: ProposedAction | null }>('/ta/workflow/history')
+      .then(({ data }) => {
+        if (data.messages && data.messages.length > 0) {
+          setMessages(data.messages)
+        }
+        if (data.canvas) setCanvas(data.canvas)
+        if (data.proposed_action) setPendingAction(data.proposed_action)
+      })
+      .catch(() => {})
+  }, [])
 
   // Auto-scroll to the bottom whenever new messages arrive or "Thinking…" toggles.
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages, sending])
+
+  // Clear local state + Redis session history so the TA can start a fresh thread.
+  async function resetChat() {
+    if (sending) return
+    setMessages([INITIAL_GREETING])
+    setCanvas(null)
+    setPendingAction(null)
+    setActionMsg(null)
+    api.delete('/ta/workflow/history').catch(() => {})
+  }
 
   // Send the user's typed message to the backend and merge the assistant reply +
   // canvas update + any proposed action into local state.
@@ -166,6 +220,20 @@ export default function WorkflowTab() {
           simple: pendingAction.simple ?? false,
         })
         setActionMsg(`Booked ${pendingAction.student_name} for ${fmt(pendingAction.start_time)}.`)
+      } else if (pendingAction.kind === 'decision') {
+        if (!pendingAction.question_summary) {
+          throw new Error('Decision card missing question summary')
+        }
+        await api.post('/decisions/create', {
+          request_id: pendingAction.request_id,
+          question_summary: pendingAction.question_summary,
+          context: pendingAction.context ?? '',
+          ta_recommendation: pendingAction.ta_recommendation ?? '',
+          options: pendingAction.options && pendingAction.options.length > 0
+            ? pendingAction.options
+            : ['Approve', 'Deny'],
+        })
+        setActionMsg(`Sent decision card for ${pendingAction.student_name} to your professor.`)
       } else {
         // Decline endpoint is a simple POST with no body.
         await api.post(`/ta/decline/${pendingAction.request_id}`)
@@ -185,6 +253,17 @@ export default function WorkflowTab() {
     <div className="flex h-[calc(100vh-9rem)] divide-x divide-gray-200 bg-white">
       {/* ── Left: Chat ────────────────────────────────────────────── */}
       <div className="flex flex-col w-[420px] shrink-0">
+        {/* Compact chat header with New chat reset */}
+        <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-200 bg-white">
+          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wide">AI Co-pilot</span>
+          <button
+            onClick={resetChat}
+            disabled={sending}
+            className="text-xs text-gray-500 hover:text-indigo-600 disabled:opacity-50 transition"
+          >
+            New chat
+          </button>
+        </div>
         {/* Scrollable transcript */}
         <div ref={scrollRef} className="flex-1 overflow-auto p-4 space-y-3 bg-gray-50">
           {messages.map((m, i) => (
@@ -221,7 +300,7 @@ export default function WorkflowTab() {
                 }
               }}
               rows={2}
-              placeholder="Ask: 'show pending requests', 'pull up Alex's history', 'find optimal slots for request 12'…"
+              placeholder="Ask: 'show pending requests', 'how's my burnout risk?', 'draft a decision for request 12'…"
               className="flex-1 resize-none border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400"
               disabled={sending}
             />
@@ -256,6 +335,7 @@ export default function WorkflowTab() {
         {canvas?.type === 'requests' && <RequestsCanvasView c={canvas as RequestsCanvas} />}
         {canvas?.type === 'history' && <HistoryCanvasView c={canvas as HistoryCanvas} />}
         {canvas?.type === 'slots' && <SlotsCanvasView c={canvas as SlotsCanvas} />}
+        {canvas?.type === 'cognitive_load' && <CognitiveLoadCanvasView c={canvas as CognitiveLoadCanvas} />}
 
         {/* Confirmation card is always rendered below the canvas when present. */}
         {pendingAction && (
@@ -393,21 +473,102 @@ function SlotsCanvasView({ c }: { c: SlotsCanvas }) {
   )
 }
 
+// Renders the TA's current cognitive load, burnout risk, and 7-day breakdown.
+function CognitiveLoadCanvasView({ c }: { c: CognitiveLoadCanvas }) {
+  const d = c.data
+  const pct = Math.min(100, Math.max(0, d.today_score))
+  const barColor =
+    d.burnout_risk === 'HIGH' ? 'bg-red-500' :
+    d.burnout_risk === 'MEDIUM' ? 'bg-amber-500' :
+    'bg-green-500'
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-gray-900">Your Cognitive Load</h2>
+        <BurnoutBadge risk={d.burnout_risk} />
+      </div>
+
+      <div className="grid grid-cols-3 gap-3 mb-5">
+        <div className="border border-gray-200 rounded-xl p-3 bg-gray-50">
+          <p className="text-xs text-gray-500">Today's Score</p>
+          <p className="text-2xl font-bold text-gray-900 mt-0.5">{d.today_score}</p>
+          <div className="w-full h-1.5 bg-gray-200 rounded-full mt-2 overflow-hidden">
+            <div className={`h-full ${barColor}`} style={{ width: `${pct}%` }} />
+          </div>
+        </div>
+        <div className="border border-gray-200 rounded-xl p-3 bg-gray-50">
+          <p className="text-xs text-gray-500">Meetings Today</p>
+          <p className="text-2xl font-bold text-gray-900 mt-0.5">{d.today_meeting_count}</p>
+        </div>
+        <div className="border border-gray-200 rounded-xl p-3 bg-gray-50">
+          <p className="text-xs text-gray-500">Next 7 Days</p>
+          <p className="text-2xl font-bold text-gray-900 mt-0.5">{d.upcoming_7d_meetings}</p>
+        </div>
+      </div>
+
+      <Section title="7-day score history">
+        {d.daily_scores.length === 0 ? (
+          <Empty />
+        ) : (
+          <div className="space-y-1.5">
+            {d.daily_scores.map(day => (
+              <div key={day.date} className="flex items-center justify-between text-sm py-1.5 border-b border-gray-100">
+                <span className="text-gray-700 font-medium">{day.date}</span>
+                <span className="text-xs text-gray-500">{day.meeting_count} meeting{day.meeting_count === 1 ? '' : 's'}</span>
+                <span className="text-xs font-semibold text-indigo-700">Score {day.score}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+    </div>
+  )
+}
+
 // Confirmation gate. We *never* mutate server state directly from chat — the AI proposes,
 // the TA confirms here. This protects against the model hallucinating a booking.
 function ActionCard({ action, onConfirm, onCancel, busy }: {
   action: ProposedAction; onConfirm: () => void; onCancel: () => void; busy: boolean
 }) {
+  const titleLabel =
+    action.kind === 'book' ? 'Book' :
+    action.kind === 'decision' ? 'Send Decision Card for' :
+    'Decline'
+  const buttonLabel =
+    action.kind === 'book' ? 'Confirm book' :
+    action.kind === 'decision' ? 'Send to Professor' :
+    'Confirm decline'
+
   return (
     <div className="border-2 border-amber-300 bg-amber-50 rounded-lg p-4 mt-4">
       <p className="text-xs font-semibold text-amber-700 uppercase tracking-wide mb-2">
         Confirm {action.kind}
       </p>
       <p className="text-sm text-gray-900 mb-1">
-        <strong>{action.kind === 'book' ? 'Book' : 'Decline'}</strong> request from <strong>{action.student_name}</strong>
+        <strong>{titleLabel}</strong> request from <strong>{action.student_name}</strong>
       </p>
       {action.kind === 'book' && action.start_time && action.end_time && (
         <p className="text-sm text-gray-700">{fmt(action.start_time)} → {fmt(action.end_time)}</p>
+      )}
+      {action.kind === 'decision' && (
+        <div className="mt-2 bg-white border border-amber-200 rounded-lg p-3 space-y-1.5 text-xs text-gray-700">
+          {action.question_summary && (
+            <p className="font-semibold text-gray-900">{action.question_summary}</p>
+          )}
+          {action.ta_recommendation && (
+            <p><span className="font-medium text-gray-800">TA recommendation:</span> {action.ta_recommendation}</p>
+          )}
+          {action.options && action.options.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {action.options.map((opt, i) => (
+                <span key={i} className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
+                  {opt}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       )}
       <p className="text-xs text-gray-600 mt-1">{action.summary}</p>
       <div className="flex gap-2 mt-3">
@@ -416,7 +577,7 @@ function ActionCard({ action, onConfirm, onCancel, busy }: {
           disabled={busy}
           className="bg-amber-600 text-white px-4 py-1.5 rounded-lg text-sm font-medium hover:bg-amber-700 disabled:opacity-50"
         >
-          {busy ? 'Working…' : `Confirm ${action.kind}`}
+          {busy ? 'Working…' : buttonLabel}
         </button>
         <button
           onClick={onCancel}
